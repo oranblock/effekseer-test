@@ -18,12 +18,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install headless deps
+      - name: Install headless + Effekseer Linux runtime deps
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb libgl1 libgtk-3-0 libfontconfig1 libopenal1 libxi6 libxrandr2 libxcursor1 libxinerama1 unzip jq
+          sudo apt-get install -y -qq \
+            xvfb libgl1 libgl1-mesa-dri libglu1-mesa \
+            libx11-6 libx11-xcb1 libxrandr2 libxi6 libxcursor1 libxinerama1 libxss1 \
+            libgtk-3-0 libpulse0 libopenal1 libfontconfig1 zenity unzip jq
 
-      - name: Download latest Effekseer Linux + WebGL from GitHub API
+      - name: Download latest Effekseer Linux + WebGL
         run: |
           set -e
           curl -sSL -H "User-Agent: gh-actions" \
@@ -32,8 +35,6 @@ jobs:
 
           LINUX_URL=$(jq -r '.assets[] | select(.name | test("Linux\\.zip$"; "i")) | .browser_download_url' /tmp/rel.json | head -n1)
           WEBGL_URL=$(jq -r '.assets[] | select(.name | test("WebGL.*\\.zip$"; "i")) | .browser_download_url' /tmp/rel.json | head -n1)
-          echo "Linux: $LINUX_URL"
-          echo "WebGL: $WEBGL_URL"
 
           mkdir -p /tmp/efk_linux /tmp/efk_webgl
           curl -sSL "$LINUX_URL" -o /tmp/efk_linux.zip
@@ -42,30 +43,53 @@ jobs:
           curl -sSL "$WEBGL_URL" -o /tmp/efk_webgl.zip
           unzip -oq /tmp/efk_webgl.zip -d /tmp/efk_webgl
 
-          # Inspect extracted binary layout
-          find /tmp/efk_linux -maxdepth 4 -type f -name 'Effekseer*' -exec ls -la {} +
-          EFK_BIN=$(find /tmp/efk_linux -type f \( -name 'Effekseer' -o -name 'Effekseer.AppImage' \) | head -n1)
-          if [ -z "$EFK_BIN" ]; then
-            echo "ERROR: Effekseer binary not found"
-            exit 1
-          fi
+          EFK_BIN=$(find /tmp/efk_linux -path '*/Tool/Effekseer' -type f | head -n1)
+          [ -z "$EFK_BIN" ] && EFK_BIN=$(find /tmp/efk_linux -type f -name 'Effekseer' | head -n1)
           chmod +x "$EFK_BIN"
+          [ -f "$(dirname "$EFK_BIN")/bin/Effekseer" ] && chmod +x "$(dirname "$EFK_BIN")/bin/Effekseer"
           echo "EFK_BIN=$EFK_BIN" >> "$GITHUB_ENV"
+          echo "Using binary: $EFK_BIN"
 
       - name: Copy matching WebGL runtime into libs/
         run: |
           mkdir -p libs
           for f in effekseer.min.js effekseer.wasm effekseer.js; do
             SRC=$(find /tmp/efk_webgl -type f -name "$f" | head -n1)
-            if [ -n "$SRC" ]; then
-              cp -f "$SRC" "libs/$f"
-              echo "Copied $SRC -> libs/$f"
-            fi
+            [ -n "$SRC" ] && cp -f "$SRC" "libs/$f"
           done
           ls -lh libs/
 
+      - name: Smoke test 1 file (full log if error)
+        run: |
+          export LIBGL_ALWAYS_SOFTWARE=1
+          TEST_IN="$(realpath "$(find Resources/packs -type f -iname '*.efkproj' | sort | head -n1)")"
+          TEST_OUT="/tmp/smoke_test.efk"
+          echo "Testing: $TEST_IN"
+          set +e
+          xvfb-run -a "$EFK_BIN" -cui -in "$TEST_IN" -e "$TEST_OUT" >/tmp/smoke.log 2>&1
+          RC=$?
+          set -e
+          echo "Exit code: $RC"
+          echo "--- STDOUT/STDERR ---"
+          cat /tmp/smoke.log
+          echo "---------------------"
+          # Check if Effekseer wrote an error*.txt file
+          for errf in error*.txt "$(dirname "$EFK_BIN")"/error*.txt "$(dirname "$EFK_BIN")"/bin/error*.txt; do
+            [ -f "$errf" ] && echo "--- $errf ---" && cat "$errf"
+          done
+          if [ "$RC" -ne 0 ] || [ ! -s "$TEST_OUT" ]; then
+            echo "--- Checking missing shared libraries (ldd) ---"
+            ldd "$(dirname "$EFK_BIN")/bin/Effekseer" 2>&1 | grep "not found" || true
+            find "$(dirname "$EFK_BIN")/bin" -name "*.so*" -exec ldd {} + 2>&1 | grep "not found" | sort -u || true
+            echo "--- Trying without xvfb / direct binary ---"
+            xvfb-run -a --server-args="-screen 0 1280x720x24" "$EFK_BIN" -cui -in "$TEST_IN" -e "$TEST_OUT" 2>&1 | head -n 40 || true
+            exit 1
+          fi
+          echo "SMOKE TEST OK! Size: $(stat -c%s "$TEST_OUT") bytes"
+
       - name: Batch convert all .efkproj files
         run: |
+          export LIBGL_ALWAYS_SOFTWARE=1
           FMT="${{ inputs.format }}"
           [ -z "$FMT" ] && FMT="efk"
           FLAG="-e"
@@ -73,29 +97,22 @@ jobs:
 
           OK=0
           FAIL=0
-          FAIL_LIST="/tmp/failed.txt"
-          : > "$FAIL_LIST"
+          : > /tmp/failed.txt
 
           while IFS= read -r -d '' f; do
             ABS_IN="$(realpath "$f")"
             ABS_OUT="${ABS_IN%.*}.${FMT}"
-            DIR_IN="$(dirname "$ABS_IN")"
-            echo ">>> Converting: $f -> $(basename "$ABS_OUT")"
-            if (cd "$DIR_IN" && timeout 30 xvfb-run -a "$EFK_BIN" -cui -in "$ABS_IN" "$FLAG" "$ABS_OUT" >/tmp/efk_log.txt 2>&1) && [ -s "$ABS_OUT" ]; then
+            if timeout 45 xvfb-run -a "$EFK_BIN" -cui -in "$ABS_IN" "$FLAG" "$ABS_OUT" >/tmp/efk_log.txt 2>&1 && [ -s "$ABS_OUT" ]; then
               OK=$((OK + 1))
             else
               FAIL=$((FAIL + 1))
-              echo "$f" >> "$FAIL_LIST"
-              echo "    WARN failed: $(tail -n 3 /tmp/efk_log.txt | tr '\n' ' ')"
+              echo "$f" >> /tmp/failed.txt
+              echo "FAIL: $f -> $(head -n 3 /tmp/efk_log.txt | tr '\n' ' ')"
             fi
           done < <(find Resources -type f -iname '*.efkproj' ! -path '*/Pierre01_130/*' ! -path '*/Pierre02_130/*' -print0 | sort -z)
 
-          echo ""
           echo "=== SUMMARY: $OK converted, $FAIL failed ==="
-          if [ -s "$FAIL_LIST" ]; then
-            echo "Failed files:"
-            cat "$FAIL_LIST"
-          fi
+          [ -s /tmp/failed.txt ] && cat /tmp/failed.txt || true
 
       - name: Rebuild Resources/manifest.json
         run: |
