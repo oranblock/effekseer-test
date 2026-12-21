@@ -1,0 +1,3 @@
+*.bak
+source-*.zip
+__pycache__/

@@ -1,0 +1,127 @@
+name: Convert efkproj to efk/efkefc
+
+on:
+  workflow_dispatch:
+    inputs:
+      format:
+        description: "Output format (efk or efkefc)"
+        required: true
+        default: "efk"
+        type: choice
+        options:
+          - efk
+          - efkefc
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install headless deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libgl1 libgtk-3-0 libfontconfig1 libopenal1 libxi6 libxrandr2 libxcursor1 libxinerama1 unzip jq
+
+      - name: Download latest Effekseer Linux + WebGL from GitHub API
+        run: |
+          set -e
+          curl -sSL -H "User-Agent: gh-actions" \
+            https://api.github.com/repos/effekseer/Effekseer/releases/latest -o /tmp/rel.json
+          echo "Release tag: $(jq -r '.tag_name' /tmp/rel.json)"
+
+          LINUX_URL=$(jq -r '.assets[] | select(.name | test("Linux\\.zip$"; "i")) | .browser_download_url' /tmp/rel.json | head -n1)
+          WEBGL_URL=$(jq -r '.assets[] | select(.name | test("WebGL.*\\.zip$"; "i")) | .browser_download_url' /tmp/rel.json | head -n1)
+          echo "Linux: $LINUX_URL"
+          echo "WebGL: $WEBGL_URL"
+
+          mkdir -p /tmp/efk_linux /tmp/efk_webgl
+          curl -sSL "$LINUX_URL" -o /tmp/efk_linux.zip
+          unzip -oq /tmp/efk_linux.zip -d /tmp/efk_linux
+
+          curl -sSL "$WEBGL_URL" -o /tmp/efk_webgl.zip
+          unzip -oq /tmp/efk_webgl.zip -d /tmp/efk_webgl
+
+          # Inspect extracted binary layout
+          find /tmp/efk_linux -maxdepth 4 -type f -name 'Effekseer*' -exec ls -la {} +
+          EFK_BIN=$(find /tmp/efk_linux -type f \( -name 'Effekseer' -o -name 'Effekseer.AppImage' \) | head -n1)
+          if [ -z "$EFK_BIN" ]; then
+            echo "ERROR: Effekseer binary not found"
+            exit 1
+          fi
+          chmod +x "$EFK_BIN"
+          echo "EFK_BIN=$EFK_BIN" >> "$GITHUB_ENV"
+
+      - name: Copy matching WebGL runtime into libs/
+        run: |
+          mkdir -p libs
+          for f in effekseer.min.js effekseer.wasm effekseer.js; do
+            SRC=$(find /tmp/efk_webgl -type f -name "$f" | head -n1)
+            if [ -n "$SRC" ]; then
+              cp -f "$SRC" "libs/$f"
+              echo "Copied $SRC -> libs/$f"
+            fi
+          done
+          ls -lh libs/
+
+      - name: Batch convert all .efkproj files
+        run: |
+          FMT="${{ inputs.format }}"
+          [ -z "$FMT" ] && FMT="efk"
+          FLAG="-e"
+          [ "$FMT" = "efkefc" ] && FLAG="-o"
+
+          OK=0
+          FAIL=0
+          FAIL_LIST="/tmp/failed.txt"
+          : > "$FAIL_LIST"
+
+          while IFS= read -r -d '' f; do
+            ABS_IN="$(realpath "$f")"
+            ABS_OUT="${ABS_IN%.*}.${FMT}"
+            DIR_IN="$(dirname "$ABS_IN")"
+            echo ">>> Converting: $f -> $(basename "$ABS_OUT")"
+            if (cd "$DIR_IN" && timeout 30 xvfb-run -a "$EFK_BIN" -cui -in "$ABS_IN" "$FLAG" "$ABS_OUT" >/tmp/efk_log.txt 2>&1) && [ -s "$ABS_OUT" ]; then
+              OK=$((OK + 1))
+            else
+              FAIL=$((FAIL + 1))
+              echo "$f" >> "$FAIL_LIST"
+              echo "    WARN failed: $(tail -n 3 /tmp/efk_log.txt | tr '\n' ' ')"
+            fi
+          done < <(find Resources -type f -iname '*.efkproj' ! -path '*/Pierre01_130/*' ! -path '*/Pierre02_130/*' -print0 | sort -z)
+
+          echo ""
+          echo "=== SUMMARY: $OK converted, $FAIL failed ==="
+          if [ -s "$FAIL_LIST" ]; then
+            echo "Failed files:"
+            cat "$FAIL_LIST"
+          fi
+
+      - name: Rebuild Resources/manifest.json
+        run: |
+          python3 - <<'PY'
+          import os, json
+          files = []
+          for root, _, fs in os.walk("Resources"):
+              if "Pierre01_130" in root or "Pierre02_130" in root:
+                  continue
+              for f in sorted(fs):
+                  if f.lower().endswith((".efk", ".efkefc")):
+                      files.append(os.path.join(root, f).replace("\\", "/"))
+          files.sort()
+          with open("Resources/manifest.json", "w", encoding="utf-8") as fp:
+              json.dump(files, fp, indent=2)
+          print(f"Total playable in manifest.json: {len(files)}")
+          PY
+
+      - name: Upload converted effects + matching WebGL libs
+        uses: actions/upload-artifact@v4
+        with:
+          name: effekseer-converted
+          path: |
+            Resources/manifest.json
+            Resources/**/*.efk
+            Resources/**/*.efkefc
+            libs/effekseer.min.js
+            libs/effekseer.wasm
+          if-no-files-found: warn
